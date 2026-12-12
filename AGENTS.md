@@ -2,6 +2,13 @@
 
 These rules apply to the whole repository.
 
+## Personal fork
+
+`mine` is the default development branch; `master` mirrors the upstream `master` branch. Follow
+[BRANCHES.md](BRANCHES.md): group personal changes by responsibility into a small number of commits,
+and integrate corrections into the corresponding personal commit. The user has authorized those
+commits and delivery to this fork. Preserve upstream history.
+
 ## Objective and scope
 
 Complete the user's explicit deliverable within the applicable product and external contracts.

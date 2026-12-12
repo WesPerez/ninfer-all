@@ -1,0 +1,147 @@
+name: Mine Windows application
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mine-windows-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 350
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.cache/objects
+      CCACHE_MAXSIZE: 6Gi
+      CCACHE_COMPILERCHECK: content
+      CCACHE_DEPEND: 'true'
+      CCACHE_COMPRESSLEVEL: '5'
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install CUDA 13.4 for RTX 50 series
+        run: |
+          $version = '13.4.3'
+          $installer = Join-Path $env:RUNNER_TEMP 'cuda.exe'
+          Invoke-WebRequest -Uri "https://developer.download.nvidia.com/compute/cuda/$version/network_installers/cuda_$($version)_windows_x86_64_network.exe" -OutFile $installer
+          $packages = 'nvcc','crt','nvvm','cudart','cublas','cublas_dev','nvtx','thrust','cuda_profiler_api','cuobjdump'
+          $process = Start-Process -FilePath $installer -ArgumentList (@('-s') + @($packages | ForEach-Object { "${_}_13.4" })) -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw 'CUDA installation failed' }
+          $cuda = "${env:ProgramFiles}\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
+          foreach ($part in 'bin\nvcc.exe','bin\cuobjdump.exe','lib\x64\cublas.lib','include\cuda_runtime.h') {
+            if (-not (Test-Path -LiteralPath (Join-Path $cuda $part))) { throw "Missing $part" }
+          }
+          python .github/scripts/fetch-cuda-license.py --version $version --output "$cuda/EULA.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'CUDA licence check failed' }
+          "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
+          "$cuda\bin" >> $env:GITHUB_PATH
+      - name: Import compiler
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'MSVC x64 tools missing' }
+          $before = @{}
+          Get-ChildItem Env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          $vars = cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" >nul && set"
+          if ($LASTEXITCODE -ne 0) { throw 'Compiler environment failed' }
+          $vars | ForEach-Object {
+            if ($_ -match '^([^=]+)=(.*)$' -and $Matches[1] -ne 'CUDA_PATH' -and $before[$Matches[1]] -cne $Matches[2]) {
+              "$($Matches[1])=$($Matches[2])" >> $env:GITHUB_ENV
+            }
+          }
+          python -m pip install ninja
+          if ($LASTEXITCODE -ne 0) { throw 'Ninja installation failed' }
+      - name: Install real FFmpeg and codecs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $deps = Join-Path $env:RUNNER_TEMP 'ninfer-deps'
+          $tree = Join-Path $deps 'ffmpeg'
+          New-Item -ItemType Directory -Path $tree -Force | Out-Null
+          $asset = gh release view latest --repo BtbN/FFmpeg-Builds --json assets --jq '[.assets[].name | select(test("^ffmpeg-n9\\.[0-9]+-latest-win64-lgpl-shared-9\\.[0-9]+\\.zip$"))] | sort | last'
+          if ($LASTEXITCODE -ne 0 -or -not $asset) { throw 'FFmpeg 9 asset not found' }
+          gh release download latest --repo BtbN/FFmpeg-Builds --pattern $asset --output "$deps\ffmpeg.zip"
+          if ($LASTEXITCODE -ne 0) { throw 'FFmpeg download failed' }
+          Expand-Archive -LiteralPath "$deps\ffmpeg.zip" -DestinationPath $deps
+          $source = Get-ChildItem -LiteralPath $deps -Directory -Filter 'ffmpeg-*' | Select-Object -First 1
+          foreach ($dir in 'include','lib','bin') { Copy-Item -LiteralPath (Join-Path $source.FullName $dir) -Destination $tree -Recurse }
+          Copy-Item -LiteralPath (Join-Path $source.FullName 'LICENSE.txt') -Destination "$tree\LICENSE.txt"
+          foreach ($name in 'avformat','avcodec','avutil','swscale') {
+            if (-not (Test-Path -LiteralPath "$tree\lib\$name.lib")) { throw "Missing real FFmpeg library $name" }
+          }
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --classic zlib:x64-windows zstd:x64-windows
+          if ($LASTEXITCODE -ne 0) { throw 'Codec libraries installation failed' }
+          $codecs = "$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
+          "NINFER_FFMPEG_TREE=$tree" >> $env:GITHUB_ENV
+          "NINFER_CODECS_TREE=$codecs" >> $env:GITHUB_ENV
+          cmake -DNINFER_MEDIA_SOURCES_DIR=third_party/media-sources -DNINFER_MEDIA_SOURCES_ONLY=MBEDTLS -P cmake/FetchMediaSources.cmake
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned TLS source check failed' }
+      - name: Install verified compiler cache
+        run: python .github/scripts/install-compiler-cache.py
+      - name: Restore compiled objects
+        id: objects
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/objects
+          key: mine-ccache4.14.2-cuda13.4-sm120a-${{ github.sha }}-${{ github.run_id }}
+          restore-keys: mine-ccache4.14.2-cuda13.4-sm120a-
+      - name: Verify compiler cache invalidation
+        env:
+          ARCHS: 120a
+        run: |
+          python .github/scripts/check-compiler-cache.py
+          if ($LASTEXITCODE -ne 0) { throw 'Compiler cache verification failed' }
+      - name: Configure
+        run: |
+          $env:NINFER_VERSION = 'mine-codex-responses'
+          "NINFER_VERSION=$env:NINFER_VERSION" >> $env:GITHUB_ENV
+          cmake -S . -B build-mine -G Ninja -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH/bin/nvcc.exe" -DCMAKE_CUDA_ARCHITECTURES=120a `
+            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache `
+            "-DNINFER_VCPKG_TREE=$env:NINFER_FFMPEG_TREE" "-DCMAKE_PREFIX_PATH=$env:NINFER_CODECS_TREE" `
+            "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLATION_ROOT/installed" -DVCPKG_TARGET_TRIPLET=x64-windows `
+            "-DNINFER_FFMPEG_NOTICE=$env:NINFER_FFMPEG_TREE/LICENSE.txt" `
+            -DNINFER_NVCC_SPLIT_COMPILE=2 -DNINFER_CUDA_PTX=OFF -DNINFER_WINDOWS_KERNEL_DLL=ON `
+            -DNINFER_SHARED_RUNTIME=ON -DBUILD_TESTING=OFF -DNINFER_BUILD_BENCHMARKS=ON
+          if ($LASTEXITCODE -ne 0) { throw 'Configuration failed' }
+      - name: Build Windows programs
+        id: build
+        run: |
+          cmake --build build-mine --parallel 2 --target ninfer ninfer-serve ninfer_bench ninfer-calibrate ninfer-perplexity ninfer-ngram-profile
+          if ($LASTEXITCODE -ne 0) { throw 'Application build failed' }
+      - name: Save completed objects
+        if: always() && steps.build.outcome != 'skipped' && steps.objects.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/objects
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+      - name: Package and verify
+        run: |
+          $env:NINFER_BUILD_ROOT = "$pwd/build-mine"
+          & ./scripts/package-release.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mine-windows-sm120a
+          path: |
+            dist/*.7z.*
+            dist/SHA256SUMS-*.txt
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: windows-build-diagnostics
+          path: |
+            build-mine/CMakeFiles/CMakeConfigureLog.yaml
+            build-mine/.ninja_log
+            build-mine/generated/ninfer_build_id.h
+          include-hidden-files: true
+          if-no-files-found: ignore

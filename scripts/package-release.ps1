@@ -103,6 +103,12 @@ if ($VcpkgEntry.Count -eq 1) {
         Copy-Item -LiteralPath $notice.FullName -Destination (Join-Path $ProductRoot "LICENSE-$name.txt")
     }
 }
+# Preserve the notice when FFmpeg comes from a standalone distribution.
+$FfmpegNoticeEntry = @($Cache | Where-Object { $_ -match '^NINFER_FFMPEG_NOTICE:[^=]+=' })
+if ($FfmpegNoticeEntry.Count -eq 1) {
+    $FfmpegNotice = ($FfmpegNoticeEntry[0] -split '=', 2)[1]
+    Copy-Item -LiteralPath $FfmpegNotice -Destination (Join-Path $ProductRoot 'LICENSE-ffmpeg.txt')
+}
 # Mbed TLS is compiled into the binaries from its pinned release (cmake/NinferMbedTLS.cmake).
 Copy-Item -LiteralPath (Join-Path $BuildRoot 'third_party\mbedtls\LICENSE') -Destination (Join-Path $ProductRoot 'LICENSE-mbedtls.txt')
 $Cuobjdump = Join-Path $CudaRoot 'bin\cuobjdump.exe'
