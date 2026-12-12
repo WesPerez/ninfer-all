@@ -2230,7 +2230,7 @@ wire response contains typed `output` Items.
 | `metadata` | at most 16 string pairs; keys at most 64 characters and values at most 512 |
 | `client_metadata` | Codex client extension; an object or `null`, accepted as opaque tracing metadata with no generation effect |
 | `reasoning.effort` | `none` requests disabled thinking; other standard effort values pass to the selected template |
-| `reasoning.summary`, `reasoning.generate_summary` | `auto`, `concise` or `detailed` (other values are rejected, and the two must agree when both are sent); a value requests the same fixed protocol placeholder summary without changing model execution, and is echoed in the response. `reasoning.context` and `reasoning.mode` are rejected with `reasoning_option_not_supported` |
+| `reasoning.summary`, `reasoning.generate_summary` | `auto`, `concise` or `detailed` (other values are rejected, and the two must agree when both are sent); a value requests the same fixed protocol placeholder summary without changing model execution, and is echoed in the response. `reasoning.context: "all_turns"` requests `preserve_thinking:true`; conflicting preservation settings and other context values are rejected. `reasoning.mode` is unsupported |
 | `chat_template_kwargs` | template parameters as a JSON object; standard options merge with typed fields |
 | `preserve_thinking` | alias for `chat_template_kwargs.preserve_thinking`; conflicting values are rejected |
 | `graft` | NInfer extension: name of a [prompt graft](#prompt-grafts), or `null`; also accepted by input token count |
@@ -2239,8 +2239,12 @@ wire response contains typed `output` Items.
 | `bad_words` | vLLM's [banned words](#banned-words), or `null`; needs `--structured-output`; rejected by input token count |
 | `banned_scripts` | NInfer extension: [banned scripts](#banned-scripts), or `null`; needs `--structured-output`; rejected by input token count |
 | `text.format` | `text`, `json_object`, or flat `json_schema`; see [structured output](#structured-output) |
-| `tools` | direct function definitions or namespace groups containing function definitions; see below |
-| `tool_choice` | `auto`, `none`, a named function, `required` over a single callable tool, or function-only `allowed_tools` in either mode; a namespaced selection carries both `namespace` and `name` |
+| `text.verbosity` | `low`, `medium`, or `high`; low/high add a leading developer preference for final-answer detail, without rewriting input history. This is a soft prompt preference, not a guaranteed answer length |
+| `tools` | direct function/custom definitions or namespace groups containing them; custom tools use one string `input` internally and return `custom_tool_call` Items |
+| `additional_tools` | Codex tool batches in `input` Items, or a top-level array; later definitions replace the same tool and extend namespace groups; input update positions remain developer turns |
+| client `tool_search` | `execution:"client"` searches return native `tool_search_call` Items with object arguments; the client returns `tool_search_output` with a `tools` array |
+| `defer_loading` | true hides a tool's callable schema until it appears in `tool_search_output`; returned tools activate even if their wire declaration still says true; search descriptions include discoverable names and descriptions |
+| `tool_choice` | `auto`, `none`, a named function/custom tool, `required` over a single callable tool, or `allowed_tools` in either mode; a namespaced selection carries both `namespace` and `name` |
 | `parallel_tool_calls` | `true` by default; `false` is accepted only when no effective tool is callable |
 | `max_tool_calls` | non-negative integer accepted as a hosted-tool no-op; NInfer does not execute hosted tools |
 | `truncation` | omitted or `disabled`; overlong input fails instead of silently dropping Items |
@@ -2269,9 +2273,11 @@ String `input` is normalized to one user `message` with an `input_text` part. Ar
 | `refusal` | assistant-message replay part; its text enters assistant history |
 | `input_image` | user- or assistant-message part with a data-URI or ([`--media-urls`](#media-urls)) HTTP(S) `image_url`; `detail` `auto`, `high` or `low` (see [image detail](#image-detail)); requires server `--vision` |
 | `input_video` | NInfer extension with a data-URI or ([`--media-urls`](#media-urls)) HTTP(S) `video_url`; requires server `--vision` |
-| `reasoning` | raw replay Item with `reasoning_text` content (`content` itself may be omitted); summary/encrypted metadata may accompany raw text but cannot replace it |
+| `reasoning` | raw replay Item with `reasoning_text` content, or this server's intact versioned `encrypted_content` replay state; summaries and another provider's opaque state cannot reconstruct model reasoning |
 | `function_call` | completed assistant call with optional `id` and namespace, plus required `call_id`, `name`, and JSON-object string `arguments`; `async` may only be `false` |
 | `function_call_output` | completed result with required `call_id` and optional matching name/namespace assertion; `output` may be a string or a non-empty array of `input_text`/`input_image` parts |
+| `custom_tool_call` | completed assistant call with `call_id`, `name`, optional namespace, and string `input`; same call pairing rules as function calls |
+| `custom_tool_call_output` | completed result paired by `call_id`; same output content forms as function results |
 
 Contiguous assistant-owned Items form one assistant history turn: `reasoning` and assistant
 message content, then `function_call`. Multiple message Items append their content parts, multiple
@@ -2294,7 +2300,7 @@ An `input_text`, `input_image`, or tool-result part may carry
 boundaries; they affect reuse opportunities, not prompt identity or output semantics. String
 message status/phase metadata is accepted but has no Qwen prompt representation.
 
-`input_file`, `input_audio`, image `file_id`, reasoning metadata without raw reasoning text,
+`input_file`, `input_audio`, image `file_id`, reasoning metadata without raw text or valid local replay state,
 partial tool Items, and other Item/content types are not supported. HTTP media URLs
 stored in a response chain are fetched again when that chain is continued; use data URIs when the
 historical media bytes must be immutable.
@@ -2365,8 +2371,8 @@ call, with `forced_call_closed` set.
 A function's `strict:true` constrains its arguments to its schema on a server started with
 `--structured-output` and is refused without it, unless `--unconstrained-response-format` lets it
 run non-strict (see [Structured output](#structured-output)). NInfer does not execute functions,
-so hosted tools, remote MCP tools, and custom free-form tools are rejected. Deferred
-loading, output schemas, and caller restrictions that exclude direct invocation are also rejected
+so hosted tools and remote MCP tools have no server executor. Custom tools return their input to
+the client for execution. Output schemas and caller restrictions that exclude direct invocation are rejected
 because their semantics cannot be honored.
 
 ### Response object and usage
@@ -2379,9 +2385,21 @@ A terminal wire response has `object: "response"`, one of `completed`, `incomple
 - an assistant `message` containing an `output_text` part;
 - one or more `function_call` Items.
 
-When `include:["reasoning.encrypted_content"]` is requested, reasoning Items also
-carries en `encrypted_content` equal to its raw `reasoning_text`. This field is **not**
-**encrypted** and provides no confidentiality.
+When `include:["reasoning.encrypted_content"]` is requested, reasoning Items carry a
+`ninfer-reasoning-v1:` replay envelope in `encrypted_content`. It contains the exact reasoning text,
+model and Item identity, with a SHA-256 checksum. A stateless client can replay only this field and
+the Item identity under `store:false`; the server restores the same raw reasoning. Conflicting raw
+text, damaged envelopes and mismatched model/Item identities are rejected. This field is **not
+encrypted or authenticated**, and provides no confidentiality. It is not interchangeable with
+OpenAI's or another model's opaque state. No transcript store is required for this replay.
+
+Custom tool format declarations are descriptive prompt metadata. The internal one-string function
+schema does not automatically enable strict decoding; custom tools do not require
+`--structured-output`. The declared grammar of the string itself is not enforced. Only a complete,
+unambiguous `input` string becomes a custom call. SSE publishes
+`response.custom_tool_call_input.delta` and `.done`, followed by the same completed custom Item as
+the non-streaming response. Tools are executed by the client. Codex can connect directly to
+`/v1/responses`; no external protocol gateway is required for these fields.
 
 Ordinary model/string stops produce `completed`. Output-token or context-capacity exhaustion
 produces `incomplete` with `incomplete_details.reason: "max_output_tokens"`. Errors accepted after
@@ -2460,6 +2478,13 @@ held. Tool markup that never opens a function is flushed back as ordinary text w
 `store` defaults to `true`. Stored Responses live only in this server process and are bounded by an
 LRU store. They are lost on restart and are not OpenAI's durable cloud retention service.
 
+When `previous_response_id` is present and `tools` is omitted, the effective tool declarations
+inherit from the retained response, including already loaded search results. An explicit `tools`
+array replaces that inherited set. The Engine currently renders effective schemas in its leading
+tool block; loading or changing tools can therefore invalidate the prompt prefix cache even though
+the corresponding declaration/result Items retain their history positions. This is not yet the
+append-only schema rendering used by OpenAI's hosted tool search.
+
 `previous_response_id` reconstructs the complete stored input/output Item history before the new
 input. The current `instructions` value is placed first but is not saved into the continuation
 context, matching the Responses rule that previous top-level instructions do not carry forward.
@@ -2515,7 +2540,7 @@ curl http://127.0.0.1:8080/v1/responses/input_tokens \
 Unsupported Create fields include Conversations, prompt templates, context management,
 `access_programs`, hosted moderation, `include` values other than
 `reasoning.encrypted_content`, background execution, compaction, files/audio, and
-OpenAI-hosted/MCP/custom tools. Except for the two explicitly documented placeholders,
+OpenAI-hosted/MCP execution. Client-executed custom tools are supported as described above. Except for the two explicitly documented placeholders,
 these are compatibility boundaries rather than silently accepted approximations.
 
 

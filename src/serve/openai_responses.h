@@ -25,6 +25,8 @@ struct GenerationOutcome;
 struct OpenAIResponsesFunctionIdentity {
     std::string name;
     std::optional<std::string> wire_namespace;
+    bool custom = false;
+    bool tool_search = false;
 
     bool operator==(const OpenAIResponsesFunctionIdentity&) const = default;
 };
@@ -42,10 +44,13 @@ struct OpenAIResponsesPromptRequest {
     // the caller never wants a retrievable Response object.
     std::optional<std::string> prompt_cache_key;
     std::optional<std::string> reasoning_summary;
+    std::optional<std::string> text_verbosity;
 };
 
 struct OpenAIResponsesCreateRequest {
     OpenAIResponsesPromptRequest prompt;
+    // Keep the caller's name for stateless replay when a model lease resolves an alias.
+    std::string wire_model;
     nlohmann::json metadata    = nlohmann::json::object();
     nlohmann::json tools       = nlohmann::json::array();
     nlohmann::json tool_choice = "auto";
@@ -81,10 +86,12 @@ struct BuiltOpenAIResponse {
 };
 
 OpenAIResponsesCreateRequest parse_openai_responses_create_request(const RequestJson& body,
-                                                                   const RequestLimits& limits);
+                                                                   const RequestLimits& limits,
+                                                                   OpenAIResponsesStore* store = nullptr);
 
 OpenAIResponsesPromptRequest
-parse_openai_responses_input_tokens_request(const RequestJson& body, const RequestLimits& limits);
+parse_openai_responses_input_tokens_request(const RequestJson& body, const RequestLimits& limits,
+                                            OpenAIResponsesStore* store = nullptr);
 
 OpenAIResponsesResolvedPrompt
 resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,

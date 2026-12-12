@@ -19,6 +19,7 @@ add_library(ninfer_serve STATIC
   llamacpp_http.cpp
   openai_common.cpp
   openai_responses_request.cpp
+  openai_responses_replay.cpp
   openai_responses_state.cpp
   openai_responses_response.cpp
   anthropic_messages_request.cpp

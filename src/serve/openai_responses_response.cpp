@@ -1,4 +1,5 @@
 #include "serve/openai_responses.h"
+#include "serve/openai_responses_replay.h"
 
 #include "serve/generation_service.h"
 #include "serve/openai_common.h"
@@ -84,18 +85,50 @@ void add_wire_function_identity(Json& object, const OpenAIResponsesCreateRequest
     if (position->second.wire_namespace) { object["namespace"] = *position->second.wire_namespace; }
 }
 
+bool custom_call(const OpenAIResponsesCreateRequest& request, std::string_view name) {
+    const auto found = request.tool_identities.find(std::string(name));
+    return found != request.tool_identities.end() && found->second.custom;
+}
+
+bool search_call(const OpenAIResponsesCreateRequest& request, std::string_view name) {
+    const auto found = request.tool_identities.find(std::string(name));
+    return found != request.tool_identities.end() && found->second.tool_search;
+}
+
+Json search_arguments(std::string_view arguments) {
+    Json parsed = Json::parse(arguments, nullptr, false);
+    if (!parsed.is_object()) {
+        throw ApiException(ApiError{.status = 502, .type = "server_error",
+            .message = "tool search arguments must be a complete JSON object",
+            .code = "invalid_tool_search_arguments"});
+    }
+    return parsed;
+}
+
+std::string custom_input(std::string_view arguments) {
+    const Json parsed = Json::parse(arguments, nullptr, false);
+    if (!parsed.is_object() || parsed.size() != 1 || !parsed.contains("input") ||
+        !parsed.at("input").is_string()) {
+        throw ApiException(ApiError{.status = 502, .type = "server_error",
+            .message = "custom tool arguments must contain exactly one complete input string",
+            .code = "invalid_custom_tool_arguments"});
+    }
+    return parsed.at("input").get<std::string>();
+}
+
 // Build the display-only reasoning summary requested by the client.
 Json reasoning_summary(const OpenAIResponsesCreateRequest& request) {
     if (!request.prompt.reasoning_summary) { return Json::array(); }
     return Json::array({Json{{"type", "summary_text"}, {"text", kReasoningSummaryPlaceholder}}});
 }
 
-// Mirror raw reasoning into the opaque field requested by Harness. This is deliberately not
-// encryption; replayed prompt and cache semantics continue to come only from reasoning_text.
+// Clients may retain only this opaque field. Carry lossless replay state with explicit ownership.
 void add_reasoning_encrypted_content(Json& item, const OpenAIResponsesCreateRequest& request,
                                      const std::string& reasoning) {
     if (request.include_reasoning_encrypted_content) {
-        item["encrypted_content"] = reasoning;
+        item["encrypted_content"] = encode_openai_reasoning_replay(
+            request.wire_model.empty() ? request.prompt.model : request.wire_model,
+            item.at("id").get_ref<const std::string&>(), reasoning);
     }
 }
 
@@ -228,12 +261,20 @@ BuiltOpenAIResponse build_response(const std::string& id, std::int64_t created_a
             ids.call_ids[index] = new_openai_response_item_id("call");
         }
         const ninfer::GeneratedToolCall& call = outcome.tool_calls[index];
+        const bool custom = custom_call(request, call.name);
         Json item                             = {{"id", ids.function_calls[index]},
-                                                 {"type", "function_call"},
+                                                 {"type", custom ? "custom_tool_call" : "function_call"},
                                                  {"status", "completed"},
                                                  {"call_id", ids.call_ids[index]},
-                                                 {"arguments", call.arguments_json}};
+                                                 {custom ? "input" : "arguments",
+                                                  custom ? custom_input(call.arguments_json) : call.arguments_json}};
         add_wire_function_identity(item, request, call.name);
+        if (search_call(request, call.name)) {
+            item["type"] = "tool_search_call";
+            item["execution"] = "client";
+            item["arguments"] = search_arguments(call.arguments_json);
+            item.erase("name");
+        }
         built.output_items.push_back(std::move(item));
     }
 
@@ -594,37 +635,53 @@ OpenAIResponsesStreamFinish OpenAIResponsesEventStream::finish(const GenerationO
     impl_->ids.function_calls.reserve(outcome.tool_calls.size());
     impl_->ids.call_ids.reserve(outcome.tool_calls.size());
     for (const ninfer::GeneratedToolCall& call : outcome.tool_calls) {
+        const bool custom = custom_call(impl_->request, call.name);
+        // Validate before publishing an added Item or any executable completion.
+        const std::string payload = custom ? custom_input(call.arguments_json) : call.arguments_json;
         const std::string item_id = new_openai_response_item_id("fc");
         const std::string call_id = new_openai_response_item_id("call");
         impl_->ids.function_calls.push_back(item_id);
         impl_->ids.call_ids.push_back(call_id);
         const int output_index = impl_->next_output_index++;
+        if (search_call(impl_->request, call.name)) {
+            Json done = {{"id", item_id}, {"type", "tool_search_call"},
+                         {"status", "completed"}, {"call_id", call_id},
+                         {"execution", "client"}, {"arguments", search_arguments(call.arguments_json)}};
+            Json added = done;
+            added["status"] = "in_progress";
+            added["arguments"] = Json::object();
+            finished.events_before_terminal.push_back(sse(impl_->event(
+                "response.output_item.added", Json{{"output_index", output_index}, {"item", added}})));
+            finished.events_before_terminal.push_back(sse(impl_->event(
+                "response.output_item.done", Json{{"output_index", output_index}, {"item", done}})));
+            continue;
+        }
         Json added_item        = {{"id", item_id},
-                                  {"type", "function_call"},
+                                  {"type", custom ? "custom_tool_call" : "function_call"},
                                   {"status", "in_progress"},
                                   {"call_id", call_id},
-                                  {"arguments", ""}};
+                                  {custom ? "input" : "arguments", ""}};
         add_wire_function_identity(added_item, impl_->request, call.name);
         finished.events_before_terminal.push_back(
             sse(impl_->event("response.output_item.added",
                              Json{{"output_index", output_index}, {"item", added_item}})));
-        if (!call.arguments_json.empty()) {
+        if (!payload.empty()) {
             finished.events_before_terminal.push_back(sse(impl_->event(
-                "response.function_call_arguments.delta", Json{{"item_id", item_id},
+                custom ? "response.custom_tool_call_input.delta" : "response.function_call_arguments.delta", Json{{"item_id", item_id},
                                                                {"output_index", output_index},
-                                                               {"delta", call.arguments_json}})));
+                                                               {"delta", payload}})));
         }
         Json arguments_done = {{"item_id", item_id},
                                {"output_index", output_index},
-                               {"arguments", call.arguments_json}};
+                               {custom ? "input" : "arguments", payload}};
         add_wire_function_identity(arguments_done, impl_->request, call.name);
         finished.events_before_terminal.push_back(
-            sse(impl_->event("response.function_call_arguments.done", std::move(arguments_done))));
+            sse(impl_->event(custom ? "response.custom_tool_call_input.done" : "response.function_call_arguments.done", std::move(arguments_done))));
         Json done_item = {{"id", item_id},
-                          {"type", "function_call"},
+                          {"type", custom ? "custom_tool_call" : "function_call"},
                           {"status", "completed"},
                           {"call_id", call_id},
-                          {"arguments", call.arguments_json}};
+                          {custom ? "input" : "arguments", payload}};
         add_wire_function_identity(done_item, impl_->request, call.name);
         finished.events_before_terminal.push_back(
             sse(impl_->event("response.output_item.done",

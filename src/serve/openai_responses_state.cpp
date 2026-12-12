@@ -176,6 +176,11 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
     if (request.instructions) {
         resolved.generation.messages.push_back(instruction_turn(*request.instructions));
     }
+    if (request.text_verbosity && *request.text_verbosity != "medium") {
+        resolved.generation.messages.push_back(instruction_turn(
+            *request.text_verbosity == "low" ? "Prefer a concise final answer."
+                                            : "Prefer a detailed final answer when useful."));
+    }
     resolved.generation.messages.insert(resolved.generation.messages.end(),
                                         std::make_move_iterator(context.begin()),
                                         std::make_move_iterator(context.end()));

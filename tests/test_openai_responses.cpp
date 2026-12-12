@@ -4,6 +4,7 @@
 
 #include "serve/generation_service.h"
 #include "serve/openai_responses.h"
+#include "serve/openai_responses_replay.h"
 #include "serve/structured_output.h"
 #include "serve/translate.h"
 
@@ -68,6 +69,11 @@ Json parse_event(const std::string& wire) {
     Json payload            = Json::parse(wire.substr(begin, wire.size() - begin - 2));
     if (payload.at("type") != type) { throw std::runtime_error("SSE type mismatch"); }
     return payload;
+}
+
+std::string replay_text(const Json& item) {
+    return decode_openai_reasoning_replay(item.at("encrypted_content").get<std::string>(), "m",
+                                           item.at("id").get<std::string>());
 }
 
 ChatTurn text_turn(ninfer::ChatRole role, std::string text) {
@@ -537,7 +543,7 @@ int test_response_output_history_round_trip() {
     int failures = 0;
     failures += check(
         built.output_history.size() == 1 && replay.prompt.input_turns.size() == 5 &&
-            built.output_items[0].at("encrypted_content") == outcome.reasoning &&
+            replay_text(built.output_items[0]) == outcome.reasoning &&
             same_assistant_turn(replay.prompt.input_turns[1], built.output_history[0]) &&
             same_assistant_turn(replay.prompt.input_turns[1], plain_replay.prompt.input_turns[1]),
         "Reasoning Items did not round-trip without changing prompt or cache semantics");
@@ -870,10 +876,9 @@ int test_namespace_tools() {
     Json nested_custom                 = body;
     nested_custom["tool_choice"]       = "auto";
     nested_custom["tools"][0]["tools"] = Json::array({Json{{"type", "custom"}, {"name", "raw"}}});
-    failures += check(api_code([&] {
-                          (void)parse_openai_responses_create_request(nested_custom, limits());
-                      }) == "tool_type_not_supported",
-                      "namespace custom tools remain explicitly unsupported");
+    failures += check(parse_openai_responses_create_request(nested_custom, limits())
+                          .tool_identities.at("mcp__clock__raw").custom,
+                      "namespace custom tools retain a custom wire identity");
 
     // Hosted tools are dropped rather than rejected on this endpoint too.
     Json hosted           = body;
@@ -1233,7 +1238,7 @@ int test_response_object() {
         check(response.at("reasoning").at("summary") == "concise" &&
                   response.at("output")[0].at("summary") == summary &&
                   response.at("output")[0].at("content")[0].at("text") == "thought" &&
-                  response.at("output")[0].at("encrypted_content") == "thought",
+                  replay_text(response.at("output")[0]) == "thought",
               "reasoning placeholders preserve raw reasoning in both replays");
     failures += check(response.at("max_output_tokens").is_null(),
                       "omitted output budget remains null in the response");
@@ -1282,7 +1287,7 @@ int test_response_object() {
                           limited.body.at("completed_at").is_null() &&
                           limited.body.at("output").size() == 1 &&
                           limited.body.at("output")[0].at("type") == "reasoning" &&
-                          limited.body.at("output")[0].at("encrypted_content") == "thought",
+                          replay_text(limited.body.at("output")[0]) == "thought",
                       "reasoning-only incomplete output does not invent an empty message");
 
     GenerationOutcome tools = sample_outcome();
@@ -1419,7 +1424,7 @@ int test_sse_sequence_and_failures() {
             failures += check(payload.at("output_index") == 0 &&
                                   payload.at("item").at("id") == reasoning_id &&
                                   payload.at("item").at("summary") == summary &&
-                                  payload.at("item").at("encrypted_content") == "thought",
+                                  replay_text(payload.at("item")) == "thought",
                               "reasoning output_item.done carries the complete raw mirror");
         } else if (type.starts_with("response.reasoning_summary_")) {
             failures +=
@@ -1472,10 +1477,7 @@ int test_sse_sequence_and_failures() {
             parse_event(wire.back()).at("type") == "response.completed" &&
             parse_event(wire.back()).at("response").at("reasoning").at("summary") == "detailed" &&
             parse_event(wire.back()).at("response").at("output")[0].at("summary") == summary &&
-            parse_event(wire.back())
-                    .at("response")
-                    .at("output")[0]
-                    .at("encrypted_content") == "thought" &&
+            replay_text(parse_event(wire.back()).at("response").at("output")[0]) == "thought" &&
             text_deltas == "answer",
         "SSE starts, reconstructs output, and terminates canonically");
 
@@ -1604,7 +1606,7 @@ int test_sse_reasoning_after_content() {
                           text_of(done[1]) == "answer" &&
                           text_of(done[2]) == ", second thought" &&
                           text_of(done[3]) == ", amended" &&
-                          done[2].at("encrypted_content") == ", second thought",
+                          replay_text(done[2]) == ", second thought",
                       "reasoning after content did not stream as Items in the model's order");
     bool same_output = output.size() == done.size();
     for (std::size_t i = 0; same_output && i < done.size(); ++i) {
@@ -1769,10 +1771,229 @@ int test_lora_extension() {
     return failures;
 }
 
+int test_direct_codex_tools_and_replay() {
+    int failures = 0;
+    const Json tool = {{"type", "namespace"}, {"name", "client"},
+        {"tools", Json::array({Json{{"type", "custom"}, {"name", "apply_patch"},
+                                   {"description", "Apply a patch"}}})}};
+    Json body = {{"model", "m"}, {"store", false},
+                 {"input", Json::array({Json{{"type", "additional_tools"},
+                                              {"tools", Json::array({tool})}},
+                                         Json{{"role", "user"}, {"content", "Edit a file"}}})},
+                 {"reasoning", {{"effort", "high"}, {"context", "all_turns"}}},
+                 {"text", {{"verbosity", "low"}}},
+                 {"include", Json::array({"reasoning.encrypted_content"})},
+                 {"tool_choice", {{"type", "custom"}, {"namespace", "client"},
+                                    {"name", "apply_patch"}}}};
+    const auto request = parse_openai_responses_create_request(body, limits());
+    Json batches = body;
+    failures += check(!request.prompt.generation.tools.front().strict &&
+                          !drop_unavailable_constraints(request.prompt.generation, false, false),
+                      "custom declarations do not enable strict grammar or require structured output");
+    Json extra = tool;
+    extra["tools"] = Json::array({Json{{"type", "function"}, {"name", "read_file"}}});
+    batches["input"].push_back(Json{{"type", "additional_tools"}, {"tools", Json::array({extra})}});
+    const auto batched = parse_openai_responses_create_request(batches, limits());
+    failures += check(batched.prompt.input_turns.size() == 3 && batched.tools.size() == 1 &&
+                          batched.tools[0]["tools"].size() == 2,
+                      "one namespace can receive different tools in later batches");
+    Json nullable = body;
+    nullable["input"][0]["tools"][0]["tools"][0]["description"] = nullptr;
+    nullable["input"][0]["tools"][0]["tools"][0]["format"] = Json{{"type", "text"}};
+    failures += check(api_code([&] { (void)parse_openai_responses_create_request(nullable, limits()); }).empty(),
+                      "custom tool format accepts a null optional description");
+    failures += check(request.prompt.input_turns.size() == 2 && request.tools.size() == 1 &&
+                          request.tool_identities.at("client__apply_patch").custom &&
+                          request.prompt.generation.preserve_thinking == true &&
+                          request.prompt.generation.tool_choice.forced_name == "client__apply_patch",
+                      "direct Codex declarations, named custom choice and reasoning context parse");
+    OpenAIResponsesStore store(16, 1U << 20);
+    const auto resolved = resolve_openai_responses_prompt(request.prompt, store, "resp_direct", false);
+    failures += check(resolved.generation.messages.front().role == ninfer::ChatRole::Developer &&
+                          resolved.generation.messages.front().content.front().text ==
+                              "Prefer a concise final answer.",
+                      "verbosity is a leading soft preference without rewriting history");
+    const std::string input = "*** Begin Patch\n+Unicode text: 世界\n*** End Patch";
+    GenerationOutcome outcome;
+    outcome.reasoning = "Preserve the exact patch input";
+    outcome.finish_reason = ninfer::FinishReason::StopToken;
+    outcome.tool_calls.push_back(ninfer::GeneratedToolCall{
+        .name = "client__apply_patch", .arguments_json = Json{{"input", input}}.dump()});
+    const auto built = make_openai_response_object("resp_direct", 1, request, {}, outcome);
+    auto alias = request;
+    alias.prompt.model = "canonical-model";
+    const auto aliased = make_openai_response_object("resp_alias", 1, alias, {}, outcome);
+    failures += check(replay_text(aliased.output_items.front()) == outcome.reasoning,
+                      "reasoning state retains the original model name after alias resolution");
+    const auto& call = built.output_items.back();
+    failures += check(call.at("type") == "custom_tool_call" && call.at("name") == "apply_patch" &&
+                          call.at("namespace") == "client" && call.at("input") == input,
+                      "custom output preserves its free text and namespace");
+    Json replay = body;
+    replay["tool_choice"] = "none";
+    replay["input"].push_back(Json(built.output_items.front()));
+    replay["input"].back().erase("content");
+    replay["input"].push_back(Json(call));
+    replay["input"].push_back(Json{{"type", "custom_tool_call_output"},
+                                    {"call_id", call.at("call_id")}, {"output", "applied"}});
+    const auto next = parse_openai_responses_create_request(replay, limits());
+    const auto continued = resolve_openai_responses_prompt(next.prompt, store, "resp_next", false);
+    failures += check(next.prompt.input_turns[2].reasoning_content == outcome.reasoning &&
+                          next.prompt.input_turns[2].tool_calls[0].arguments_json ==
+                              Json{{"input", input}}.dump() &&
+                          continued.generation.messages.back().tool_call_id == call.at("call_id").get<std::string>(),
+                      "store=false opaque reasoning and custom tool result round-trip losslessly");
+    Json tampered = replay;
+    std::string carrier = tampered["input"][2]["encrypted_content"].get<std::string>();
+    const auto at = carrier.find("Preserve");
+    carrier[at] = 'X';
+    tampered["input"][2]["encrypted_content"] = carrier;
+    failures += check(api_code([&] { (void)parse_openai_responses_create_request(tampered, limits()); }) ==
+                          "reasoning_content_not_supported", "changed reasoning carrier is rejected");
+    tampered = replay;
+    tampered["model"] = "other";
+    failures += check(api_code([&] { (void)parse_openai_responses_create_request(tampered, limits()); }) ==
+                          "reasoning_content_not_supported", "cross-model reasoning carrier is rejected");
+    tampered = replay;
+    tampered["input"][2]["id"] = "rs_other";
+    failures += check(api_code([&] { (void)parse_openai_responses_create_request(tampered, limits()); }) ==
+                          "reasoning_content_not_supported", "cross-item reasoning carrier is rejected");
+    tampered = replay;
+    tampered["input"][2]["encrypted_content"] = "foreign-provider-state";
+    failures += check(api_code([&] { (void)parse_openai_responses_create_request(tampered, limits()); }) ==
+                          "reasoning_content_not_supported", "foreign opaque reasoning is not guessed");
+    OpenAIResponsesEventStream stream("resp_stream", 1, request, {});
+    auto wire = stream.start();
+    auto finish = stream.finish(outcome);
+    wire.insert(wire.end(), finish.events_before_terminal.begin(), finish.events_before_terminal.end());
+    wire.push_back(stream.terminal(finish.response));
+    int custom_done = 0;
+    for (const auto& frame : wire) {
+        const auto event = parse_event(frame);
+        if (event.at("type") == "response.custom_tool_call_input.done") {
+            ++custom_done;
+            failures += check(event.at("input") == input && event.at("namespace") == "client",
+                              "custom SSE completion preserves input and identity");
+        }
+    }
+    failures += check(custom_done == 1 && finish.response.output_items.back().at("input") == input,
+                      "custom stream and non-stream have the same completed payload");
+    outcome.tool_calls[0].arguments_json = R"({"input":"unfinished)";
+    failures += check(api_code([&] {
+        (void)make_openai_response_object("bad", 1, request, {}, outcome);
+    }) == "invalid_custom_tool_arguments", "truncated custom wrapping is never executable");
+    Json conflict = body;
+    conflict["preserve_thinking"] = false;
+    failures += check(api_code([&] { (void)parse_openai_responses_create_request(conflict, limits()); }) ==
+                          "conflicting_template_option", "conflicting reasoning preservation is rejected");
+    return failures;
+}
+
+int test_client_tool_search() {
+    int failures = 0;
+    const Json deferred = {{"type", "function"}, {"name", "read_file"},
+        {"description", "Read a workspace file"}, {"defer_loading", true},
+        {"parameters", {{"type", "object"}, {"properties", {{"path", {{"type", "string"}}}}}}}};
+    const Json group = {{"type", "namespace"}, {"name", "workspace"},
+                        {"tools", Json::array({deferred})}};
+    Json body = {{"model", "m"}, {"store", false},
+                 {"input", Json::array({Json{{"role", "user"}, {"content", "Read README.md"}}})},
+                 {"tools", Json::array({Json{{"type", "tool_search"}, {"execution", "client"}}, group})}};
+    const auto first = parse_openai_responses_create_request(body, limits());
+    failures += check(first.prompt.generation.tools.size() == 1 &&
+                          first.prompt.generation.tools.front().name == "tool_search",
+                      "unloaded deferred schemas are not callable");
+    GenerationOutcome outcome;
+    outcome.finish_reason = ninfer::FinishReason::StopToken;
+    outcome.tool_calls.push_back(ninfer::GeneratedToolCall{
+        .name = "tool_search", .arguments_json = R"({"query":"read file","limit":1})"});
+    const auto built = make_openai_response_object("resp_search", 1, first, {}, outcome);
+    const Json call = built.output_items.front();
+    failures += check(call.at("type") == "tool_search_call" && call.at("execution") == "client" &&
+                          call.at("arguments").is_object() && !call.contains("name"),
+                      "tool search output has the native client-executed shape");
+    body["input"].push_back(call);
+    body["input"].push_back(Json{{"type", "tool_search_output"}, {"call_id", call.at("call_id")},
+        {"status", "completed"}, {"execution", "client"}, {"tools", Json::array({group})}});
+    const auto next = parse_openai_responses_create_request(body, limits());
+    OpenAIResponsesStore store(16, 1U << 20);
+    const auto resolved = resolve_openai_responses_prompt(next.prompt, store, "resp_next", false);
+    failures += check(next.prompt.generation.tools.size() == 2 &&
+                          resolved.generation.messages.back().tool_call_id == call.at("call_id").get<std::string>(),
+                      "returned deferred=true schemas activate and preserve the search call graph");
+    ninfer::serve::StoredOpenAIResponse retained;
+    retained.id = "resp_retained_search";
+    retained.session_key = "search_session";
+    retained.response = Json{{"tools", next.tools}};
+    store.put(std::move(retained));
+    Json continuation = {{"model", "m"}, {"previous_response_id", "resp_retained_search"},
+                         {"input", "Continue"}};
+    failures += check(parse_openai_responses_create_request(continuation, limits(), &store)
+                          .prompt.generation.tools.size() == 2,
+                      "stored continuations inherit the loaded tool definitions when omitted");
+    continuation["tools"] = Json::array();
+    failures += check(parse_openai_responses_create_request(continuation, limits(), &store)
+                          .prompt.generation.tools.empty(),
+                      "an explicit empty tools array clears inherited tools");
+    Json updated = group;
+    updated["tools"][0]["description"] = "Updated file reader";
+    updated["tools"][0]["defer_loading"] = false;
+    body["input"].push_back(Json{{"type", "additional_tools"}, {"role", "developer"},
+                                {"tools", Json::array({updated})}});
+    const auto changed = parse_openai_responses_create_request(body, limits());
+    failures += check(changed.prompt.generation.tools.size() == 2 &&
+                          changed.prompt.generation.tools.back().description == "Updated file reader" &&
+                          changed.prompt.input_turns.back().role == ninfer::ChatRole::Developer,
+                      "later definitions replace the same tool at a preserved history position");
+    Json replacement = body;
+    replacement["input"].insert(replacement["input"].end() - 1,
+        Json{{"type", "function_call"}, {"call_id", "old_reader"}, {"namespace", "workspace"},
+             {"name", "read_file"}, {"arguments", R"({"path":"README.md"})"}});
+    replacement["input"].insert(replacement["input"].end() - 1,
+        Json{{"type", "function_call_output"}, {"call_id", "old_reader"}, {"output", "read"}});
+    replacement["input"].back()["tools"][0]["tools"][0] =
+        Json{{"type", "custom"}, {"name", "read_file"}};
+    const auto replaced = parse_openai_responses_create_request(replacement, limits());
+    failures += check(replaced.prompt.generation.tools.size() == 2 &&
+                          replaced.tool_identities.at("workspace__read_file").custom &&
+                          replaced.prompt.input_turns[3].tool_calls[0].arguments_json == R"({"path":"README.md"})",
+                      "a custom replacement preserves earlier function call arguments");
+    Json empty = body;
+    empty["input"].erase(3);
+    empty["input"][2]["tools"] = Json::array();
+    failures += check(parse_openai_responses_create_request(empty, limits()).prompt.generation.tools.size() == 1,
+                      "empty search result keeps deferred tools unloaded");
+    OpenAIResponsesEventStream stream("resp_search_stream", 1, first, {});
+    (void)stream.start();
+    const auto finish = stream.finish(outcome);
+    int search_done = 0;
+    for (const auto& frame : finish.events_before_terminal) {
+        const auto event = parse_event(frame);
+        if (event.at("type") == "response.output_item.done") {
+            ++search_done;
+            failures += check(event.at("item").at("type") == "tool_search_call" &&
+                                  event.at("item").at("arguments").is_object(),
+                              "tool search SSE publishes a complete executable native item");
+        }
+    }
+    failures += check(search_done == 1, "one tool search completion is emitted");
+    Json invalid = body;
+    invalid["input"][1]["arguments"] = "{}";
+    failures += check(!api_code([&] { (void)parse_openai_responses_create_request(invalid, limits()); }).empty(),
+                      "search history rejects string-encoded arguments");
+    invalid = body;
+    invalid["tools"][0]["execution"] = "server";
+    failures += check(api_code([&] { (void)parse_openai_responses_create_request(invalid, limits()); }) ==
+                          "tool_type_not_supported", "server search is not misrepresented as client execution");
+    return failures;
+}
+
 } // namespace
 
 int main() {
     int failures = 0;
+    failures += test_direct_codex_tools_and_replay();
+    failures += test_client_tool_search();
     failures += test_graft_extension();
     failures += test_lora_extension();
     failures += test_thinking_budget_extension();

@@ -247,7 +247,7 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
     try {
         const RequestLimits limits = request_limits(options_);
         const auto body            = parse_json_body(req);
-        request                    = parse_openai_responses_create_request(body, limits);
+        request                    = parse_openai_responses_create_request(body, limits, &openai_responses_store_);
         lease                      = lease_model(request.prompt.model, req);
         request.prompt.model       = lease.model();
         resolved = resolve_openai_responses_prompt(request.prompt, openai_responses_store_, id,
@@ -528,7 +528,7 @@ void HttpServer::handle_response_input_tokens(const httplib::Request& req, httpl
     try {
         const RequestLimits limits = request_limits(options_);
         OpenAIResponsesPromptRequest request =
-            parse_openai_responses_input_tokens_request(parse_json_body(req), limits);
+            parse_openai_responses_input_tokens_request(parse_json_body(req), limits, &openai_responses_store_);
         const ModelRegistry::Lease lease = lease_model(request.model, req);
         OpenAIResponsesResolvedPrompt resolved =
             resolve_openai_responses_prompt(request, openai_responses_store_, std::nullopt, false);
